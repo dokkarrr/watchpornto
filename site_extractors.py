@@ -5,6 +5,8 @@ xozilla.com, eporner.com, fullvideosporn.com, pornhd3x.tv, xxvideoss.org, pornho
 """
 from __future__ import annotations
 
+import base64
+import codecs
 from dataclasses import dataclass, field
 import hashlib
 import html as html_lib
@@ -12,6 +14,7 @@ import json
 import random
 import re
 import string
+import time
 from urllib.parse import urljoin, urlparse, urlunparse
 import requests
 
@@ -170,8 +173,17 @@ def _probe_http_stream(
 
     probe_hdrs = {**hdrs, "Range": "bytes=0-0"}
     probe = sess.get(src_url, headers=probe_hdrs, timeout=25, stream=True)
+    if probe.status_code in (403, 428, 503):
+        probe.close()
+        try:
+            from curl_cffi import requests as cffi_req
+            cp = cffi_req.get(src_url, headers=probe_hdrs, impersonate="chrome", timeout=25, stream=True)
+            if cp.status_code in (200, 206):
+                probe = cp
+        except Exception:
+            pass
     probe.raise_for_status()
-    cdn_url = probe.url
+    cdn_url = str(probe.url)
     ctype = probe.headers.get("Content-Type", "").lower()
     if "mpegurl" in ctype or ".m3u8" in cdn_url.lower():
         probe.close()
@@ -328,33 +340,142 @@ def _extract_fullvideosporn(sess: requests.Session, page_url: str, wanted_qualit
     return _probe_http_stream(sess, page_url, title, f"{q_num}p", src_u, hdrs)
 
 
+BROWSER_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _browser_get(sess: requests.Session, url: str, headers: dict[str, str] | None = None, timeout: int = 25) -> tuple[int, str, str]:
+    """Fetch HTML cleanly with full browser headers; retry with curl_cffi Chrome TLS if server returns 403/428/503."""
+    hdrs = {**BROWSER_HEADERS, **(headers or {})}
+    try:
+        r = sess.get(url, headers=hdrs, timeout=timeout)
+        if r.status_code == 200 and len(r.text) > 500:
+            return r.status_code, r.url, r.text
+        last_status, last_url, last_text = r.status_code, r.url, r.text
+    except Exception:
+        last_status, last_url, last_text = 0, url, ""
+
+    try:
+        from curl_cffi import requests as cffi_req
+        cr = cffi_req.get(url, headers=hdrs, impersonate="chrome", timeout=timeout)
+        return cr.status_code, str(cr.url), cr.text
+    except Exception:
+        return last_status, last_url, last_text
+
+
+def _to_base36(n: int) -> str:
+    chars = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = []
+    while n:
+        n, r = divmod(n, 36)
+        out.append(chars[r])
+    return "".join(reversed(out)) or "0"
+
+
+def _decode_voe_blob(blob: str) -> dict:
+    s = codecs.decode(blob, "rot_13")
+    for tok in ("@$", "^^", "~@", "%?", "*~", "!!", "#&"):
+        s = s.replace(tok, "")
+    s = base64.b64decode(s + "===").decode("utf-8", "ignore")
+    s = "".join(chr(ord(c) - 3) for c in s)[::-1]
+    s = base64.b64decode(s + "===").decode("utf-8", "ignore")
+    return json.loads(s)
+
+
+def _extract_eporner(sess: requests.Session, page_url: str, wanted_quality: str) -> ExtractedStream:
+    """Native Eporner extractor via /embed/<vid>/ -> base36 hash -> /xhr/video/<vid> JSON API."""
+    m = re.search(r"/(?:video-|hd-porn/|embed/)([A-Za-z0-9]+)", page_url)
+    if not m:
+        raise RuntimeError(f"Could not parse Eporner video ID from {page_url}")
+    vid = m.group(1)
+    embed_url = f"https://www.eporner.com/embed/{vid}/"
+    status, final_u, html = _browser_get(sess, embed_url, headers={"Referer": "https://www.eporner.com/"})
+    if status != 200:
+        status, final_u, html = _browser_get(sess, page_url, headers={"Referer": "https://www.eporner.com/"})
+    if status != 200:
+        raise RuntimeError(f"Eporner page returned HTTP {status}")
+
+    title = _extract_title(html, f"eporner_{vid}")
+    mh = re.search(r"""hash\s*[:=]\s*['"]([0-9a-f]{32})['"]""", html, re.I)
+    if not mh:
+        raise RuntimeError("Could not find 32-hex hash on Eporner embed/page")
+    h = mh.group(1)
+    b36 = "".join(_to_base36(int(h[i : i + 8], 16)) for i in range(0, 32, 8))
+
+    xhr_url = (
+        f"https://www.eporner.com/xhr/video/{vid}"
+        f"?hash={b36}&domain=www.eporner.com&fallback=false&embed=true&supportedFormats=mp4"
+    )
+    xst, _, xtxt = _browser_get(sess, xhr_url, headers={"Referer": embed_url, "Accept": "application/json, */*"})
+    if xst != 200:
+        raise RuntimeError(f"Eporner XHR API returned HTTP {xst}")
+    data = json.loads(xtxt)
+    sources = data.get("sources") or {}
+    cands: list[tuple[int, int, str, str, dict[str, str]]] = []
+    for fmt_key, is_mp4 in (("mp4", 1), ("hls", 0)):
+        bucket = sources.get(fmt_key) or {}
+        if not isinstance(bucket, dict):
+            continue
+        for lbl, obj in bucket.items():
+            if not isinstance(obj, dict):
+                continue
+            src = str(obj.get("src") or "").strip()
+            if src.startswith("http"):
+                q = quality_rank(lbl, src)
+                cands.append((q, is_mp4, lbl, src, {"Referer": embed_url}))
+    if not cands:
+        raise RuntimeError("No MP4/HLS sources returned by Eporner XHR API")
+    q_num, _, q_lbl, src_u, hdrs = _select_candidate(cands, wanted_quality)
+    print(f"[+] [eporner-xhr] Extracted {len(cands)} stream(s); selected: {q_num}p ({q_lbl})", flush=True)
+    return _probe_http_stream(sess, page_url, title, f"{q_num}p", src_u, hdrs)
+
+
 def _extract_embed_media(sess: requests.Session, embed_url: str, referer: str, depth: int = 0) -> list[tuple[int, int, str, str, dict[str, str]]]:
     if depth > 2:
         return []
-    r = sess.get(embed_url, headers={"Referer": referer}, timeout=25)
-    if r.status_code != 200:
+    status, final_url, html = _browser_get(sess, embed_url, headers={"Referer": referer}, timeout=20)
+    if status != 200 or not html:
         return []
-    html = r.text
-    emb_origin = origin_of(r.url)
+    emb_origin = origin_of(final_url)
     hdrs = {"Referer": emb_origin, "Origin": emb_origin.rstrip("/")}
 
     # Follow JS mirror redirects (e.g. VOE / stream.pornflicks.tv: var MIRROR = 'https://...')
     m_mir = re.search(r"""(?:MIRROR|window\.location\.href)\s*=\s*['"](https?://[^'"]+)['"]""", html)
-    if m_mir and m_mir.group(1) != r.url:
-        sub = _extract_embed_media(sess, m_mir.group(1), r.url, depth + 1)
+    if m_mir and m_mir.group(1) != final_url:
+        sub = _extract_embed_media(sess, m_mir.group(1), final_url, depth + 1)
         if sub:
             return sub
 
-    # DoodStream / my3cloud pass_md5 resolver
+    # VOE obfuscated <script type="application/json"> blob decoder
+    m_voe_json = re.search(r'<script[^>]+type=["\']application/json["\'][^>]*>(.*?)</script>', html, re.I | re.S)
+    if m_voe_json:
+        try:
+            arr = json.loads(m_voe_json.group(1).strip())
+            if isinstance(arr, list) and arr and isinstance(arr[0], str):
+                vd = _decode_voe_blob(arr[0])
+                voe_cands: list[tuple[int, int, str, str, dict[str, str]]] = []
+                if isinstance(vd.get("direct_access_url"), str) and vd["direct_access_url"].startswith("http"):
+                    voe_cands.append((1080, 1, "voe-mp4", vd["direct_access_url"], hdrs))
+                if isinstance(vd.get("source"), str) and vd["source"].startswith("http"):
+                    voe_cands.append((1080, 0, "voe-hls", vd["source"], hdrs))
+                if voe_cands:
+                    return voe_cands
+        except Exception:
+            pass
+
+    # DoodStream / my3cloud pass_md5 resolver (supports curl_cffi fallback)
     m_dood = re.search(r"""['"](/pass_md5/[^'"]+)['"]""", html)
     if m_dood:
         m_tok = re.search(r"""\?token=([A-Za-z0-9_-]+)""", html)
         pass_url = urljoin(emb_origin, m_dood.group(1))
-        pr = sess.get(pass_url, headers={"Referer": r.url}, timeout=20)
-        if pr.status_code == 200 and pr.text.strip().startswith("http"):
+        pst, _, ptxt = _browser_get(sess, pass_url, headers={"Referer": final_url}, timeout=20)
+        if pst == 200 and ptxt.strip().startswith("http"):
             rnd = "".join(random.choices(string.ascii_letters + string.digits, k=10))
             tok = m_tok.group(1) if m_tok else m_dood.group(1).rstrip("/").split("/")[-1]
-            final_mp4 = f"{pr.text.strip()}{rnd}?token={tok}&expiry={int(random.random() * 1000000 + 1700000000000)}"
+            final_mp4 = f"{ptxt.strip()}{rnd}?token={tok}&expiry={int(time.time() * 1000)}"
             return [(720, 1, "dood-mp4", final_mp4, {"Referer": emb_origin})]
 
     blob = unpack_packer_js(html) + "\n" + html
@@ -372,19 +493,32 @@ def _extract_embed_media(sess: requests.Session, embed_url: str, referer: str, d
 
 
 def _extract_xxvideoss(sess: requests.Session, page_url: str, wanted_quality: str) -> ExtractedStream:
-    r = sess.get(page_url, headers={"Accept-Language": "en-US,en;q=0.9"}, timeout=25)
-    r.raise_for_status()
-    title = _extract_title(r.text, "xxvideoss_video")
-    iframes = re.findall(r'<iframe[^>]+src=["\']([^"\']+)["\']', r.text, re.I)
+    status, final_u, html = _browser_get(sess, page_url)
+    if status != 200:
+        raise RuntimeError(f"xxvideoss.org returned HTTP {status}")
+    title = _extract_title(html, "xxvideoss_video")
+    iframes = list(dict.fromkeys(re.findall(r'<iframe[^>]+src=["\']([^"\']+)["\']', html, re.I)))
     cands: list[tuple[int, int, str, str, dict[str, str]]] = []
     for emb in iframes:
         if not emb.startswith("http"):
             continue
-        cands.extend(_extract_embed_media(sess, emb, page_url))
-        if cands:
-            break
+        try:
+            got = _extract_embed_media(sess, emb, final_u)
+            if got:
+                cands.extend(got)
+                break
+        except Exception:
+            continue
     if not cands:
-        raise RuntimeError("No playable streams found in xxvideoss.org embeds")
+        # Try yt-dlp directly on each embed iframe URL
+        for emb in iframes:
+            if not emb.startswith("http"):
+                continue
+            try:
+                return _extract_via_ytdlp(sess, emb, wanted_quality, override_title=title, orig_page_url=page_url)
+            except Exception:
+                continue
+        raise RuntimeError(f"No playable streams found across {len(iframes)} xxvideoss.org iframe(s)")
     q_num, _, q_lbl, src_u, hdrs = _select_candidate(cands, wanted_quality)
     print(f"[+] [xxvideoss] Extracted {len(cands)} stream(s); selected: {q_num}p ({q_lbl})", flush=True)
     return _probe_http_stream(sess, page_url, title, f"{q_num}p", src_u, hdrs)
@@ -431,10 +565,27 @@ def _extract_pornhoarder(sess: requests.Session, page_url: str, wanted_quality: 
 
 def _extract_native_html_kvs(sess: requests.Session, page_url: str, wanted_quality: str) -> ExtractedStream:
     origin = origin_of(page_url)
-    resp = sess.get(page_url, headers={"Referer": origin}, timeout=25)
-    resp.raise_for_status()
-    html = resp.text
+    # Try main page with full browser headers + curl_cffi fallback; if KVS site redirects/blocks, also try /embed/<id>
+    urls_to_try = [page_url]
+    m_vid = re.search(r"/videos?/(\d+)", page_url)
+    if m_vid:
+        urls_to_try.append(f"{origin}embed/{m_vid.group(1)}")
+
+    html = ""
+    used_url = page_url
+    last_status = 0
+    for try_u in urls_to_try:
+        st, fu, txt = _browser_get(sess, try_u, headers={"Referer": origin})
+        last_status = st
+        if st == 200 and ("video_url" in txt or "<source" in txt.lower() or "/get_file/" in txt):
+            html = txt
+            used_url = fu
+            break
+    if not html:
+        raise RuntimeError(f"HTTP {last_status} / no native HTML5/KVS streams on {page_url}")
+
     title = _extract_title(html, "video")
+    used_origin = origin_of(used_url)
 
     lc_m = re.search(r"license_code\s*:\s*['\"]([^'\"]+)['\"]", html)
     license_code = lc_m.group(1) if lc_m else ""
@@ -452,7 +603,7 @@ def _extract_native_html_kvs(sess: requests.Session, page_url: str, wanted_quali
             return
         seen_u.add(u)
         is_mp4 = 0 if ".m3u8" in low else 1
-        cands.append((quality_rank(lbl, u), is_mp4, lbl, u, {"Referer": page_url}))
+        cands.append((quality_rank(lbl, u), is_mp4, lbl, u, {"Referer": used_url, "Origin": used_origin.rstrip("/")}))
 
     for tag in re.findall(r"<source\b[^>]+>", html, re.I):
         src_m = re.search(r"""src\s*=\s*['"]([^'"]+)['"]""", tag, re.I)
@@ -562,6 +713,11 @@ def extract_universal_stream(
             return _extract_xxvideoss(sess, page_url, wanted_quality)
         except Exception as exc:
             errors.append(f"xxvideoss: {exc}")
+    elif "eporner.com" in host:
+        try:
+            return _extract_eporner(sess, page_url, wanted_quality)
+        except Exception as exc:
+            errors.append(f"eporner-xhr: {exc}")
     elif "pornhoarder." in host:
         try:
             return _extract_pornhoarder(sess, page_url, wanted_quality)

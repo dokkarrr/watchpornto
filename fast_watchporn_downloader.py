@@ -36,13 +36,13 @@ from site_extractors import ExtractedStream, USER_AGENT, extract_universal_strea
 DEFAULT_BENCHMARK_SITES: dict[str, str] = {
     "4kporno.xxx": "https://www.4kporno.xxx/videos/93822941/ill-show-you-how-to-be-a-real-man-s27e5/",
     "freepornvideos.xxx": "https://www.freepornvideos.xxx/videos/93824422/bare-and-dare-round-2/",
-    "pornhd3x.tv": "https://www9.pornhd3x.tv/movies/pornstars-like-it-big-brazzers-nicole-aniston-peta-jensen-johnny-sins-game-night-shenanigans-11-11-2016",
+    "pornhd3x.tv": "https://www9.pornhd3x.tv/movies/new-miss-teela-till-d-do-us-part-early-leak-31-12-2026-hradcore-milf-bigtits-roleplay-family-reality-iluvy-lulustream-com-doodstream-co",
     "eporner.com": "https://www.eporner.com/hd-porn/zMKfSjr1elb/Deeper-Husband-On-The-Phone-With-His-Wife-While-Cheating-With-Nia-Nacci/",
     "porntrex.com": "https://www.porntrex.com/video/3467318/wanna-know-why-im-the-teachers-favorite",
     "xmegadrive.com": "https://www.xmegadrive.com/videos/voyeur-aperitif-cuckold/",
     "xozilla.com": "https://www.xozilla.com/videos/856317/nasty-babe-watching-dancing-flirtatious/",
     "fpo.xxx": "https://www.fpo.xxx/video/1392299/cotton-candi-smothered-in-tits-jay-bangher/",
-    "fullvideosporn.com": "https://fullvideosporn.com/en/video/1369635/oil-massage-with-blowjob-and-creampie-in-pussy/",
+    "fullvideosporn.com": "https://fullvideosporn.com/en/video/1093711/tru-kait-la-sirena69-and-tommy-wood-in-perfect-latina-asses-and-best-threesome-of-my-life/",
     "xxvideoss.org": "https://xxvideoss.org/phoenix-taylor-first-ever-oral-scene-threesome/",
     "pornhoarder.gd": "https://pornhoarder.gd/pornvideo/legalporno-river-lynn-23-10-2026-1080p/ancvMkk5ZFJMSEF5UG5kOUUwRU02ak5ubUd5NjlwUk9QMlRyUVRVYWdCOD0=",
     "watchporn.to": "https://watchporn.to/video/31275/nicole-aniston-and-peta-jensen-game-night-shenanigans-pornstarslikeitbig/?play=true",
@@ -104,7 +104,7 @@ def auto_tune_concurrency(
         levels.append(max_connections)
     levels = sorted(set(levels))
 
-    probe_size = 256 * 1024
+    probe_size = 512 * 1024
     best_n = 1
     best_speed = 0.0
     results: list[dict] = []
@@ -280,11 +280,13 @@ def download_parallel_http(
                                 last_throttle_t[0] = now_t
                                 recent_throttle_ts[:] = [t for t in recent_throttle_ts if now_t - t <= 15.0]
                                 recent_throttle_ts.append(now_t)
-                                if len(recent_throttle_ts) >= 2 and (now_t - last_aimd_step_t[0]) >= 5.0 and active_limit[0] > 1:
-                                    active_limit[0] -= 1
+                                if len(recent_throttle_ts) >= 2 and (now_t - last_aimd_step_t[0]) >= 3.0 and active_limit[0] > 1:
+                                    # Multiplicative halving when >= 8 workers (32->16->8->4 rapidly), step-down by 1 below 8
+                                    new_lim = max(4, active_limit[0] // 2) if active_limit[0] >= 8 else (active_limit[0] - 1)
+                                    active_limit[0] = max(1, new_lim)
                                     last_aimd_step_t[0] = now_t
                                     recent_throttle_ts.clear()
-                                    print(f"  [AIMD] HTTP {r.status_code} -> easing workers to {active_limit[0]}", flush=True)
+                                    print(f"  [AIMD] HTTP {r.status_code} -> cutting workers to {active_limit[0]}", flush=True)
                             ra = r.headers.get("Retry-After")
                             wait_s = float(ra) if ra and ra.isdigit() else min(10.0, 1.2 * (attempt + 1) + random.uniform(0.2, 0.8))
                             if attempt >= 12:
