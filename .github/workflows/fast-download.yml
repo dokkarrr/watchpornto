@@ -4,33 +4,34 @@ on:
   workflow_dispatch:
     inputs:
       url:
-        description: "watchporn.to video URL to download"
+        description: "Video URL to download (watchporn.to, 4kporno.xxx, fpo.xxx, etc.)"
         type: string
         required: false
-        default: "https://watchporn.to/video/31275/nicole-aniston-and-peta-jensen-game-night-shenanigans-pornstarslikeitbig/?play=true"
+        default: "https://www.4kporno.xxx/videos/93822941/ill-show-you-how-to-be-a-real-man-s27e5/"
       quality:
-        description: "Preferred quality (best, 1080p, 720p)"
+        description: "Preferred quality (best, 2160p, 1080p, 720p)"
         type: choice
         default: best
         options:
           - best
+          - 2160p
           - 1080p
           - 720p
       connections:
-        description: "Parallel Range connections ('auto' auto-tunes exact max without 429/503, or integer 1-32)"
+        description: "Parallel Range connections ('auto' auto-tunes max zero-429/503, or integer 1-32)"
         type: string
         required: false
         default: "auto"
       max_connections:
-        description: "Upper cap for auto-tuner (default: 16)"
+        description: "Upper cap for auto-tuner (default: 32)"
         type: string
         required: false
-        default: "16"
+        default: "32"
       chunk_mb:
-        description: "Base chunk size in MiB (default: 64 for minimal TLS overhead)"
+        description: "Chunk size in MiB ('auto' = 3 MiB on keep-alive CDNs, 64 MiB on Connection: close)"
         type: string
         required: false
-        default: "64"
+        default: "auto"
 
 jobs:
   fast-download:
@@ -55,11 +56,11 @@ jobs:
 
       - name: Run high-speed adaptive download benchmark
         env:
-          TARGET_URL: ${{ inputs.url || 'https://watchporn.to/video/31275/nicole-aniston-and-peta-jensen-game-night-shenanigans-pornstarslikeitbig/?play=true' }}
+          TARGET_URL: ${{ inputs.url || 'https://www.4kporno.xxx/videos/93822941/ill-show-you-how-to-be-a-real-man-s27e5/' }}
           QUALITY: ${{ inputs.quality || 'best' }}
           CONNECTIONS: ${{ inputs.connections || 'auto' }}
-          MAX_CONNS: ${{ inputs.max_connections || '16' }}
-          CHUNK_MB: ${{ inputs.chunk_mb || '64' }}
+          MAX_CONNS: ${{ inputs.max_connections || '32' }}
+          CHUNK_MB: ${{ inputs.chunk_mb || 'auto' }}
         run: |
           python fast_watchporn_downloader.py \
             "$TARGET_URL" \
