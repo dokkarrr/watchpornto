@@ -3,8 +3,20 @@ name: Fast Watchporn.to Bandwidth Test
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: "Run all 12 sites benchmark leaderboard or a single URL"
+        type: choice
+        default: benchmark_all_sites
+        options:
+          - benchmark_all_sites
+          - single_url
+      sites:
+        description: "For benchmark_all_sites: 'all' or comma-separated subset (e.g. 4kporno.xxx,pornhd3x.tv,eporner.com,porntrex.com)"
+        type: string
+        required: false
+        default: "all"
       url:
-        description: "Video URL to download (watchporn.to, 4kporno.xxx, fpo.xxx, etc.)"
+        description: "For single_url mode: video URL from any supported site"
         type: string
         required: false
         default: "https://www.4kporno.xxx/videos/93822941/ill-show-you-how-to-be-a-real-man-s27e5/"
@@ -18,12 +30,12 @@ on:
           - 1080p
           - 720p
       connections:
-        description: "Parallel Range connections ('auto' auto-tunes max zero-429/503, or integer 1-32)"
+        description: "Parallel connections ('auto' auto-tunes zero-429/503 max, or integer 1-32)"
         type: string
         required: false
         default: "auto"
       max_connections:
-        description: "Upper cap for auto-tuner (default: 32)"
+        description: "Upper cap for auto-tuner / HLS workers (default: 32)"
         type: string
         required: false
         default: "32"
@@ -32,6 +44,11 @@ on:
         type: string
         required: false
         default: "auto"
+      time_limit_sec:
+        description: "Max seconds per site in benchmark_all_sites (default: 60s so slow sites still report sustained speed cleanly; 0 = full download)"
+        type: string
+        required: false
+        default: "60"
 
 jobs:
   fast-download:
@@ -56,24 +73,41 @@ jobs:
 
       - name: Run high-speed adaptive download benchmark
         env:
+          RUN_MODE: ${{ inputs.mode || 'benchmark_all_sites' }}
+          SITES_LIST: ${{ inputs.sites || 'all' }}
           TARGET_URL: ${{ inputs.url || 'https://www.4kporno.xxx/videos/93822941/ill-show-you-how-to-be-a-real-man-s27e5/' }}
           QUALITY: ${{ inputs.quality || 'best' }}
           CONNECTIONS: ${{ inputs.connections || 'auto' }}
           MAX_CONNS: ${{ inputs.max_connections || '32' }}
           CHUNK_MB: ${{ inputs.chunk_mb || 'auto' }}
+          TIME_LIMIT: ${{ inputs.time_limit_sec || '60' }}
         run: |
-          python fast_watchporn_downloader.py \
-            "$TARGET_URL" \
-            --output-dir downloads \
-            --quality "$QUALITY" \
-            --connections "$CONNECTIONS" \
-            --max-connections "$MAX_CONNS" \
-            --chunk-mb "$CHUNK_MB" \
-            --verify-ffprobe
+          if [ "$RUN_MODE" = "benchmark_all_sites" ]; then
+            python fast_watchporn_downloader.py \
+              --benchmark-all \
+              --sites "$SITES_LIST" \
+              --output-dir downloads \
+              --quality "$QUALITY" \
+              --connections "$CONNECTIONS" \
+              --max-connections "$MAX_CONNS" \
+              --chunk-mb "$CHUNK_MB" \
+              --time-limit "$TIME_LIMIT" \
+              --verify-ffprobe \
+              --cleanup-each
+          else
+            python fast_watchporn_downloader.py \
+              "$TARGET_URL" \
+              --output-dir downloads \
+              --quality "$QUALITY" \
+              --connections "$CONNECTIONS" \
+              --max-connections "$MAX_CONNS" \
+              --chunk-mb "$CHUNK_MB" \
+              --verify-ffprobe \
+              --cleanup-each
+          fi
 
-      - name: Show output file & clean up disk
+      - name: Show benchmark JSON & clean up disk
         if: always()
         run: |
-          ls -lh downloads/ 2>/dev/null || true
           cat download_benchmark.json 2>/dev/null || true
           rm -rf downloads/
