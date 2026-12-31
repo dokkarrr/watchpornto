@@ -258,33 +258,42 @@ def auto_tune_concurrency(
         )
 
         if throttled == 0 and ok_cnt == n:
-            if speed_mib >= best_speed * 0.95 or n <= 6:
+            if speed_mib >= best_speed * 0.90 or n <= 6:
                 best_n = n
                 best_speed = max(best_speed, speed_mib)
         else:
-            # If e.g. 6 of 8 succeeded and 2 got 429, the exact clean server limit is ok_cnt!
-            if ok_cnt > best_n:
-                best_n = ok_cnt
-            print(f"    -> Server concurrency ceiling detected at ~{best_n} clean parallel connections.", flush=True)
-            time.sleep(1.5)
+            # Lock strictly to the highest ZERO-throttle level (only fall back to ok_cnt if even the first probe throttled)
+            if best_n == 1 and ok_cnt > 1:
+                best_n = max(1, ok_cnt - 1)
+            print(f"    -> Server concurrency ceiling detected; locking to {best_n} zero-throttle parallel connections.", flush=True)
+            time.sleep(2.0)
             break
-        time.sleep(0.35)
+        time.sleep(0.4)
 
     best_n = max(1, min(best_n, max_connections))
     print(f"[+] Selected optimal concurrency: {best_n} parallel Range workers\n", flush=True)
     return best_n, results
 
 
-def build_chunk_plan(total_bytes: int, chunk_mb: int = 16) -> list[tuple[int, int]]:
-    """Build byte-range chunks: large chunks for low TLS overhead, smaller tail chunks so all workers finish together."""
-    base_sz = max(1, chunk_mb) * 1024 * 1024
-    tail_threshold = int(total_bytes * 0.88)
-    tail_sz = max(2 * 1024 * 1024, base_sz // 4)
+def build_chunk_plan(total_bytes: int, chunk_mb: int = 64) -> list[tuple[int, int]]:
+    """Build large contiguous byte-range chunks (minimal Connection: close TLS overhead)
+    with progressively smaller tail chunks so all workers stay saturated until 99.5%.
+    """
+    base_sz = max(4, chunk_mb) * 1024 * 1024
+    mid_threshold = int(total_bytes * 0.80)
+    tail_threshold = int(total_bytes * 0.92)
+    mid_sz = max(8 * 1024 * 1024, base_sz // 4)
+    tail_sz = max(4 * 1024 * 1024, base_sz // 8)
 
     chunks: list[tuple[int, int]] = []
     pos = 0
     while pos < total_bytes:
-        sz = tail_sz if pos >= tail_threshold else base_sz
+        if pos >= tail_threshold:
+            sz = tail_sz
+        elif pos >= mid_threshold:
+            sz = mid_sz
+        else:
+            sz = base_sz
         end = min(total_bytes - 1, pos + sz - 1)
         chunks.append((pos, end))
         pos = end + 1
@@ -319,10 +328,10 @@ def download_parallel_range(
     stream: StreamInfo,
     out_path: Path,
     connections: int,
-    chunk_mb: int = 16,
+    chunk_mb: int = 64,
     wanted_quality: str = "best",
 ) -> dict:
-    """Download the entire MP4 in parallel via zero-copy os.pwrite() with adaptive backoff & token refresh."""
+    """Download the entire MP4 in parallel via zero-copy os.pwrite() with true AIMD backoff & token refresh."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     chunks = build_chunk_plan(stream.total_bytes, chunk_mb=chunk_mb)
     work_q: queue.Queue[tuple[int, int, int]] = queue.Queue()
@@ -340,6 +349,9 @@ def download_parallel_range(
     cdn_url_box = [stream.cdn_url]
     downloaded_bytes = [0]
     retries_429_503 = [0]
+    recent_throttle_ts: list[float] = []
+    last_throttle_t = [0.0]
+    last_aimd_step_t = [time.perf_counter()]
     retries_other = [0]
     token_refreshes = [0]
     active_limit = [connections]
@@ -347,7 +359,7 @@ def download_parallel_range(
     stop_event = threading.Event()
     fatal_error: list[str] = []
 
-    # Semaphore + AIMD limiter so we can gracefully shrink concurrency if 429/503 repeats
+    # Condition-based AIMD limiter: backs off on bursts of 429/503, recovers +1 after 45s clean
     active_workers = [0]
     active_cond = threading.Condition()
 
@@ -378,6 +390,9 @@ def download_parallel_range(
                 os.write(fd, data)
 
     def worker(wid: int) -> None:
+        # Stagger initial connection handshakes by 0.25s each to avoid tripping Nginx limit_req burst
+        if wid > 0:
+            time.sleep(0.25 * wid)
         while not stop_event.is_set():
             try:
                 start, end, attempt = work_q.get_nowait()
@@ -395,17 +410,23 @@ def download_parallel_range(
                 }
                 with sess.get(url_now, headers=hdrs, stream=True, timeout=(15, 45)) as r:
                     if r.status_code in (429, 503):
+                        now_t = time.perf_counter()
                         with state_lock:
                             retries_429_503[0] += 1
-                            if retries_429_503[0] % 3 == 0 and active_limit[0] > 1:
+                            last_throttle_t[0] = now_t
+                            recent_throttle_ts[:] = [t for t in recent_throttle_ts if now_t - t <= 15.0]
+                            recent_throttle_ts.append(now_t)
+                            if len(recent_throttle_ts) >= 2 and (now_t - last_aimd_step_t[0]) >= 5.0 and active_limit[0] > 1:
                                 active_limit[0] -= 1
+                                last_aimd_step_t[0] = now_t
+                                recent_throttle_ts.clear()
                                 print(
-                                    f"  [AIMD] HTTP {r.status_code} observed -> easing concurrency to {active_limit[0]}",
+                                    f"  [AIMD] Repeated HTTP {r.status_code} -> easing concurrency to {active_limit[0]}",
                                     flush=True,
                                 )
                         ra = r.headers.get("Retry-After")
-                        wait_s = float(ra) if ra and ra.isdigit() else min(12.0, 1.2 * (attempt + 1) + random.uniform(0.2, 0.8))
-                        if attempt >= 10:
+                        wait_s = float(ra) if ra and ra.isdigit() else min(12.0, 1.5 * (attempt + 1) + random.uniform(0.3, 1.0))
+                        if attempt >= 12:
                             fatal_error.append(f"Chunk {start}-{end} exceeded retries after HTTP {r.status_code}")
                             stop_event.set()
                         else:
@@ -478,6 +499,13 @@ def download_parallel_range(
         while not progress_done.wait(timeout=3.0):
             now = time.perf_counter()
             with state_lock:
+                # Additive Increase: if we stepped down earlier and had 45s of zero 429/503s, recover +1 worker
+                if active_limit[0] < connections and (now - max(last_throttle_t[0], last_aimd_step_t[0])) >= 45.0:
+                    active_limit[0] += 1
+                    last_aimd_step_t[0] = now
+                    with active_cond:
+                        active_cond.notify_all()
+                    print(f"  [AIMD] 45s clean -> restoring concurrency to {active_limit[0]}", flush=True)
                 cur_b = downloaded_bytes[0]
                 lim = active_limit[0]
                 r429 = retries_429_503[0]
@@ -545,7 +573,7 @@ def main() -> int:
     ap.add_argument("-q", "--quality", default="best", help="Quality selector (best, 1080p, 720p)")
     ap.add_argument("-c", "--connections", default="auto", help="Parallel Range connections ('auto' or integer 1-32)")
     ap.add_argument("--max-connections", type=int, default=16, help="Max concurrency when --connections auto (default: 16)")
-    ap.add_argument("--chunk-mb", type=int, default=16, help="Base chunk size in MiB (default: 16)")
+    ap.add_argument("--chunk-mb", type=int, default=64, help="Base chunk size in MiB (default: 64)")
     ap.add_argument("--verify-ffprobe", action="store_true", help="Verify downloaded MP4 integrity via ffprobe")
     ap.add_argument("--sha256", action="store_true", help="Compute SHA-256 checksum of downloaded video")
     ap.add_argument("--json-out", type=Path, default=Path("download_benchmark.json"), help="Write benchmark metrics JSON")

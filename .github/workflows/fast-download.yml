@@ -27,10 +27,10 @@ on:
         required: false
         default: "16"
       chunk_mb:
-        description: "Chunk size in MiB (default: 16)"
+        description: "Base chunk size in MiB (default: 64 for minimal TLS overhead)"
         type: string
         required: false
-        default: "16"
+        default: "64"
 
 jobs:
   fast-download:
@@ -59,7 +59,7 @@ jobs:
           QUALITY: ${{ inputs.quality || 'best' }}
           CONNECTIONS: ${{ inputs.connections || 'auto' }}
           MAX_CONNS: ${{ inputs.max_connections || '16' }}
-          CHUNK_MB: ${{ inputs.chunk_mb || '16' }}
+          CHUNK_MB: ${{ inputs.chunk_mb || '64' }}
         run: |
           python fast_watchporn_downloader.py \
             "$TARGET_URL" \
