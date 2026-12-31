@@ -400,12 +400,18 @@ def bench_aiohttp(stream: ExtractedStream, out_dir: Path, conns: int, chunk_mb: 
                     except asyncio.QueueEmpty:
                         return
                     cur = s
+                    if time_limit > 0 and (time.perf_counter() - t0) >= time_limit:
+                        stop = True
+                        return
                     try:
                         async with sess.get(stream.cdn_url, headers={"Range": f"bytes={cur}-{e}"}) as r:
                             if r.status in (429, 503):
                                 retries += 1
-                                if att < 8:
-                                    await asyncio.sleep(min(4.0, 0.5 * (att + 1)))
+                                if time_limit > 0 and (time.perf_counter() - t0) >= time_limit:
+                                    stop = True
+                                    return
+                                if att < 4:
+                                    await asyncio.sleep(min(2.0, 0.4 * (att + 1)))
                                     q.put_nowait((cur, e, att + 1))
                                 continue
                             if r.status not in (200, 206):
@@ -491,12 +497,18 @@ def bench_httpx(stream: ExtractedStream, out_dir: Path, conns: int, chunk_mb: fl
                     except asyncio.QueueEmpty:
                         return
                     cur = s
+                    if time_limit > 0 and (time.perf_counter() - t0) >= time_limit:
+                        stop = True
+                        return
                     try:
                         async with client.stream("GET", stream.cdn_url, headers={"Range": f"bytes={cur}-{e}"}) as r:
                             if r.status_code in (429, 503):
                                 retries += 1
-                                if att < 8:
-                                    await asyncio.sleep(min(4.0, 0.5 * (att + 1)))
+                                if time_limit > 0 and (time.perf_counter() - t0) >= time_limit:
+                                    stop = True
+                                    return
+                                if att < 4:
+                                    await asyncio.sleep(min(2.0, 0.4 * (att + 1)))
                                     q.put_nowait((cur, e, att + 1))
                                 continue
                             if r.status_code not in (200, 206):
@@ -575,13 +587,19 @@ def bench_curl_cffi_async(stream: ExtractedStream, out_dir: Path, conns: int, ch
                     except asyncio.QueueEmpty:
                         return
                     cur = s
+                    if time_limit > 0 and (time.perf_counter() - t0) >= time_limit:
+                        stop = True
+                        return
                     try:
                         r = await sess.get(stream.cdn_url, headers={**hdrs_base, "Range": f"bytes={cur}-{e}"}, stream=True)
                         try:
                             if r.status_code in (429, 503):
                                 retries += 1
-                                if att < 8:
-                                    await asyncio.sleep(min(4.0, 0.5 * (att + 1)))
+                                if time_limit > 0 and (time.perf_counter() - t0) >= time_limit:
+                                    stop = True
+                                    return
+                                if att < 4:
+                                    await asyncio.sleep(min(2.0, 0.4 * (att + 1)))
                                     q.put_nowait((cur, e, att + 1))
                                 continue
                             if r.status_code not in (200, 206):
