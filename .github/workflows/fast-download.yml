@@ -1,0 +1,78 @@
+name: Fast Watchporn.to Bandwidth Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "watchporn.to video URL to download"
+        type: string
+        required: false
+        default: "https://watchporn.to/video/31275/nicole-aniston-and-peta-jensen-game-night-shenanigans-pornstarslikeitbig/?play=true"
+      quality:
+        description: "Preferred quality (best, 1080p, 720p)"
+        type: choice
+        default: best
+        options:
+          - best
+          - 1080p
+          - 720p
+      connections:
+        description: "Parallel Range connections ('auto' auto-tunes exact max without 429/503, or integer 1-32)"
+        type: string
+        required: false
+        default: "auto"
+      max_connections:
+        description: "Upper cap for auto-tuner (default: 16)"
+        type: string
+        required: false
+        default: "16"
+      chunk_mb:
+        description: "Chunk size in MiB (default: 16)"
+        type: string
+        required: false
+        default: "16"
+
+jobs:
+  fast-download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install ffmpeg & Python dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r requirements.txt
+
+      - name: Run high-speed adaptive download benchmark
+        env:
+          TARGET_URL: ${{ inputs.url || 'https://watchporn.to/video/31275/nicole-aniston-and-peta-jensen-game-night-shenanigans-pornstarslikeitbig/?play=true' }}
+          QUALITY: ${{ inputs.quality || 'best' }}
+          CONNECTIONS: ${{ inputs.connections || 'auto' }}
+          MAX_CONNS: ${{ inputs.max_connections || '16' }}
+          CHUNK_MB: ${{ inputs.chunk_mb || '16' }}
+        run: |
+          python fast_watchporn_downloader.py \
+            "$TARGET_URL" \
+            --output-dir downloads \
+            --quality "$QUALITY" \
+            --connections "$CONNECTIONS" \
+            --max-connections "$MAX_CONNS" \
+            --chunk-mb "$CHUNK_MB" \
+            --verify-ffprobe
+
+      - name: Show output file & clean up disk
+        if: always()
+        run: |
+          ls -lh downloads/ 2>/dev/null || true
+          cat download_benchmark.json 2>/dev/null || true
+          rm -rf downloads/

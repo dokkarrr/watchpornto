@@ -1,0 +1,6 @@
+downloads/
+*.mp4
+*.part
+__pycache__/
+*.pyc
+download_benchmark.json
