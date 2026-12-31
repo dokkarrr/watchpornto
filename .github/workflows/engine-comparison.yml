@@ -1,0 +1,63 @@
+name: Multi-Engine Speed Benchmark (aria2c vs curl vs pycurl vs aiohttp vs httpx vs curl_cffi vs pwrite)
+
+on:
+  workflow_dispatch:
+    inputs:
+      sites:
+        description: "Comma-separated sites to test across all 8 engines (e.g. 4kporno.xxx,eporner.com,fullvideosporn.com)"
+        type: string
+        required: false
+        default: "4kporno.xxx,eporner.com,fullvideosporn.com"
+      url:
+        description: "Optional custom video URL (overrides sites)"
+        type: string
+        required: false
+        default: ""
+      time_limit_sec:
+        description: "Max seconds per individual engine test (default: 30s)"
+        type: string
+        required: false
+        default: "30"
+
+jobs:
+  engine-comparison:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install system tools (aria2c, curl, ffmpeg, libcurl-dev for pycurl)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 curl ffmpeg libcurl4-openssl-dev libssl-dev gcc
+
+      - name: Install Python libraries (requests, yt-dlp, curl_cffi, aiohttp, uvloop, httpx[http2], pycurl)
+        run: |
+          python -m pip install --upgrade pip -q
+          pip install -q -r requirements.txt
+
+      - name: Run Low -> Maximum High multi-engine benchmark
+        env:
+          SITES: ${{ inputs.sites || '4kporno.xxx,eporner.com,fullvideosporn.com' }}
+          CUSTOM_URL: ${{ inputs.url || '' }}
+          TIME_LIMIT: ${{ inputs.time_limit_sec || '30' }}
+        run: |
+          if [ -n "$CUSTOM_URL" ]; then
+            python engine_benchmark.py --url "$CUSTOM_URL" --time-limit "$TIME_LIMIT"
+          else
+            python engine_benchmark.py --sites "$SITES" --time-limit "$TIME_LIMIT"
+          fi
+
+      - name: Print benchmark summary JSON
+        if: always()
+        run: |
+          cat engine_benchmark.json 2>/dev/null || true
+          rm -rf downloads_bench/
